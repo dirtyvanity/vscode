@@ -14,13 +14,22 @@ import { equals } from '../../../../base/common/objects.js';
 import { generateUuid } from '../../../../base/common/uuid.js';
 import { localize } from '../../../../nls.js';
 import { ILogService } from '../../../log/common/log.js';
-import { AgentCompletionRequestError, AgentModelSourceUnavailableError, AgentUtilityModelUnavailableError, type IAgentCompletionRequest, type IAgentCompletionResult, type IAgentUtilityModelCompletionResult } from '../../common/agent.js';
+import { AgentCompletionRequestError, AgentModelSourceUnavailableError, AgentUtilityModelUnavailableError, type AgentModelResponseOutputAction, type IAgentCompletionRequest, type IAgentCompletionResult, type IAgentModelResponseRequest, type IAgentUtilityModelCompletionResult } from '../../common/agent.js';
+import type { ModelResponseCompletedLifecycleState } from '../../common/state/protocol/channels-model-response/state.js';
+import type { ToolDefinition } from '../../common/state/protocol/channels-session/state.js';
+import type { ModelSelection } from '../../common/state/protocol/channels-root/state.js';
 import { AGENT_HOST_COPILOT_CLIENT_NAME } from './copilotManagedSettings.js';
+import { CopilotModelResponseStream, getOfferedModelResponseTools, toCopilotModelResponseConversation, toModelResponseToolDefinitions } from './copilotModelResponses.js';
 import { omitsReasoningSummary, type ICopilotModelSourceModel } from './copilotModelSources.js';
+import { getCopilotReasoningEffort } from './copilotSessionLauncher.js';
 
 /** What a completion uses of a runtime session. */
 interface ICompletionSession extends Pick<CopilotSession, 'on' | 'abort' | 'disconnect'> {
 	sendAndWait(options: MessageOptions, timeout?: number): Promise<AssistantMessageEvent | undefined>;
+	readonly rpc: {
+		readonly history: Pick<CopilotSession['rpc']['history'], 'importConversation'>;
+		readonly sendMessages: CopilotSession['rpc']['sendMessages'];
+	};
 }
 
 /** What a completion uses of the runtime client. */
@@ -45,12 +54,13 @@ interface IRunningCompletion {
 	readonly modelSourceModel?: string;
 }
 
-interface ICompletionSessionStart {
+interface ICompletionSessionStart<T> {
 	/** Creates the completion's session on `client`. */
 	createSession(client: ICompletionClient, sessionId: string): Promise<ICompletionSession>;
 	/** Checks that the session can still be used, after it was created. */
 	didCreateSession?(): void;
-	readonly prompt: string;
+	/** Runs the completion's turn in the session. */
+	send(session: ICompletionSession): Promise<T>;
 	/** Receives the main agent's events of the session. */
 	onEvent(event: SessionEvent): void;
 	/** Runs once the prompt's run ended, before the session is deleted. */
@@ -123,7 +133,7 @@ export class CopilotCompletionSessions extends Disposable {
 					throw this._unavailable(modelId);
 				}
 			},
-			prompt: request.prompt,
+			send: session => session.sendAndWait({ prompt: request.prompt }, COMPLETION_TIMEOUT_MS),
 			onEvent: event => {
 				if (event.type === 'session.error') {
 					const { errorType, statusCode, serviceRequestId, providerCallId } = event.data;
@@ -161,7 +171,7 @@ export class CopilotCompletionSessions extends Disposable {
 					}
 					return client.createSession(getUtilityModelSessionConfig(sessionId, model, githubToken, request, this._configDirectory));
 				},
-				prompt: request.prompt,
+				send: session => session.sendAndWait({ prompt: request.prompt }, COMPLETION_TIMEOUT_MS),
 				onEvent: event => {
 					if (event.type === 'session.error') {
 						state.error = event.data;
@@ -198,6 +208,41 @@ export class CopilotCompletionSessions extends Disposable {
 		}
 	}
 
+	/**
+	 * Runs one model call on the Copilot model `request.model.id` outside any chat (AHP `createModelResponse`), with
+	 * `githubToken`'s account, or the client's own when `undefined`. The conversation is imported into a short-lived
+	 * session that offers only the request's tools, without handlers, and one turn runs over it: exactly one model
+	 * call. When the model calls tools, the calls are returned and the run is aborted before the runtime asks for
+	 * their results.
+	 *
+	 * @throws {@link AgentModelResponseInvalidError} when the runtime can't take the conversation.
+	 * @throws {@link AgentModelResponseError} when the model fails or calls a tool it wasn't offered.
+	 */
+	async runModelResponse(githubToken: string | undefined, request: IAgentModelResponseRequest, onAction: (action: AgentModelResponseOutputAction) => void, token: CancellationToken): Promise<ModelResponseCompletedLifecycleState> {
+		const conversation = toCopilotModelResponseConversation(request.messages);
+		const tools = getOfferedModelResponseTools(request.tools, request.toolMode);
+		const stream = new CopilotModelResponseStream(new Set(tools.map(tool => tool.name)), onAction);
+		await this._run({ sessionId: generateUuid() }, token, {
+			createSession: (client, sessionId) => client.createSession(getModelResponseSessionConfig(sessionId, request.model, githubToken, conversation.system, tools, this._configDirectory)),
+			onEvent: event => stream.handle(event),
+			send: async session => {
+				await session.rpc.history.importConversation({ events: conversation.events });
+				stream.arm();
+				// The runtime waits for the results of external tool calls: stop the turn once the model asked for them.
+				void stream.toolCallsRequested.then(() => session.abort()).catch(error => this._logService.trace(`[Copilot] Failed to stop a model response at its tool calls: ${error instanceof Error ? error.message : String(error)}`));
+				try {
+					await session.rpc.sendMessages({ messages: [], wait: true });
+				} catch (error) {
+					// Aborting at the tool calls ends the turn as interrupted, which isn't a failure here.
+					if (!stream.hasToolCalls) {
+						throw error;
+					}
+				}
+			},
+		});
+		return stream.complete();
+	}
+
 	/** The first utility model the account lists, remembered until a completion on it fails. */
 	private _getUtilityModel(client: ICompletionClient, githubToken: string | undefined): Promise<string | undefined> {
 		let models = this._utilityModels.get(client);
@@ -228,7 +273,7 @@ export class CopilotCompletionSessions extends Disposable {
 	}
 
 	/** Runs a completion's session, from acquiring the client until the session is deleted. */
-	private async _run(completion: IRunningCompletion, token: CancellationToken, start: ICompletionSessionStart): Promise<AssistantMessageEvent | undefined> {
+	private async _run<T>(completion: IRunningCompletion, token: CancellationToken, start: ICompletionSessionStart<T>): Promise<T> {
 		if (token.isCancellationRequested) {
 			throw new CancellationError();
 		}
@@ -255,7 +300,7 @@ export class CopilotCompletionSessions extends Disposable {
 				created.abort().catch(error => this._logService.trace(`[Copilot] Failed to abort a completion: ${error instanceof Error ? error.message : String(error)}`));
 			}));
 			try {
-				return await raceCancellationError(created.sendAndWait({ prompt: start.prompt }, COMPLETION_TIMEOUT_MS), token);
+				return await raceCancellationError(start.send(created), token);
 			} finally {
 				start.didSend?.();
 			}
@@ -383,6 +428,28 @@ function getUtilityModelSessionConfig(sessionId: string, model: string, githubTo
 		github: {
 			...(githubToken !== undefined ? { token: githubToken } : {}),
 			telemetryEnabled: false,
+		},
+	};
+}
+
+/**
+ * A session for a model response on the Copilot model `model`, with its thinking level and `githubToken`'s account:
+ * the system messages replace the system prompt, and the request's tools are the only tools. The runtime has no
+ * output cap for Copilot models, nor a per-request tool choice or temperature.
+ */
+function getModelResponseSessionConfig(sessionId: string, model: ModelSelection, githubToken: string | undefined, system: string, tools: readonly ToolDefinition[], configDirectory: string): CreateSessionOptions {
+	const reasoningEffort = getCopilotReasoningEffort(model);
+	return {
+		...getBaseSessionConfig(sessionId, { system, prompt: '' }, configDirectory),
+		model: model.id,
+		...(reasoningEffort ? { inference: { reasoningEffort } } : {}),
+		github: {
+			...(githubToken !== undefined ? { token: githubToken } : {}),
+			telemetryEnabled: false,
+		},
+		tools: {
+			definitions: toModelResponseToolDefinitions(tools),
+			availableTools: tools.map(tool => tool.name),
 		},
 	};
 }
